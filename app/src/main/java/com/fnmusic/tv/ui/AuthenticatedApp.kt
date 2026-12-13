@@ -962,6 +962,10 @@ private fun FolderBrowserScreen(
     var returnFocusPath by rememberSaveable { mutableStateOf("") }
     // 焦点所在的行（0 起）：用于“选择框不动、列表滚动”的固定光标滚动
     var focusedDirRow by remember { mutableStateOf(-1) }
+    // 焦点所在的列（0 起）：上下移动时保持列不变
+    var focusedDirColumn by remember { mutableStateOf(0) }
+    // 正在由按键处理函数自己滚屏 + 落焦点，这期间不做锚点校正
+    var keyScrollInFlight by remember { mutableStateOf(false) }
     // 由代码主动落焦点时，跳过那一次的固定光标校正（否则会把恢复的位置又顶到锚点行）
     var pendingProgrammaticRow by remember { mutableStateOf(-1) }
     val scope = rememberCoroutineScope()
@@ -1125,24 +1129,50 @@ private fun FolderBrowserScreen(
         initialFocusRequested = true
     }
 
-    // 固定光标滚动：电视端的习惯是”选择框不动、内容跟着滚”。
-    // 焦点行一变，就把这一行重新摆回可视区第 FOLDER_FOCUS_ANCHOR_ROW 行：
-    // 于是每按一下方向键，画面整体滚一行，选择框停在原地。
-    LaunchedEffect(focusedDirRow, children) {
-        val row = focusedDirRow
-        val content = children ?: return@LaunchedEffect
-        if (row < 0) return@LaunchedEffect
-        if (row == pendingProgrammaticRow) {
-            // 代码主动落的焦点（进入目录第一项 / 返回上级原文件夹）：保持原有位置，不做锚点校正
-            pendingProgrammaticRow = -1
-            return@LaunchedEffect
-        }
+    // 固定光标滚动：电视端的习惯是"选择框不动、内容跟着滚"。
+    // 焦点变化时按像素把这一行同步推回可视区第 FOLDER_FOCUS_ANCHOR_ROW 行，
+    // 用 dispatchRawDelta 立即滚动（不经过重组、协程或动画），与焦点移动在同一帧完成，
+    // 所以画面上只看到内容整体滚一行、选择框原地不动。
+    fun alignFocusRowToAnchor(rowIndex: Int, content: FolderChildren) {
+        val items = listState.layoutInfo.visibleItemsInfo
+        if (items.isEmpty()) return
         val headerItems = if (content.dirs.isNotEmpty()) 1 else 0
-        val target = (headerItems + row - FOLDER_FOCUS_ANCHOR_ROW).coerceAtLeast(0)
-        if (listState.firstVisibleItemIndex == target && listState.firstVisibleItemScrollOffset == 0) {
-            return@LaunchedEffect
+        val self = items.firstOrNull { it.index == headerItems + rowIndex } ?: return
+        val anchor = items.getOrNull(FOLDER_FOCUS_ANCHOR_ROW) ?: return
+        val delta = self.offset - anchor.offset
+        if (delta != 0) listState.dispatchRawDelta(delta.toFloat())
+    }
+
+    // 上下键自己接管：先把内容滚一行，再把焦点落到目标卡片。
+    // 这样滚动和焦点变更在同一次按键处理里完成，不会出现"框先动、列表后滚"。
+    fun moveDirFocusRow(delta: Int): Boolean {
+        val content = children ?: return false
+        val rows = content.dirs.chunked(4)
+        val row = focusedDirRow
+        if (row !in rows.indices) return false
+        val targetRow = row + delta
+        if (targetRow !in rows.indices) return false
+        val targetDirs = rows[targetRow]
+        val col = focusedDirColumn.coerceIn(0, targetDirs.lastIndex)
+        val target = targetDirs[col]
+        val requester = dirFocusRequesters[target.path] ?: return false
+        val headerItems = if (content.dirs.isNotEmpty()) 1 else 0
+        val items = listState.layoutInfo.visibleItemsInfo
+        val current = items.firstOrNull { it.index == headerItems + row }
+        val next = items.firstOrNull { it.index == headerItems + targetRow }
+        if (current != null && next != null) {
+            val shift = (next.offset - current.offset).toFloat()
+            if (shift != 0f) listState.dispatchRawDelta(shift)
         }
-        runCatching { listState.scrollToItem(target) }
+        keyScrollInFlight = true
+        try {
+            runCatching { requester.requestFocus() }
+        } finally {
+            keyScrollInFlight = false
+        }
+        focusedDirRow = targetRow
+        focusedDirColumn = col
+        return true
     }
 
     Column(Modifier.fillMaxSize().padding(horizontal = 64.dp, vertical = 24.dp)) {
@@ -1199,6 +1229,14 @@ private fun FolderBrowserScreen(
                         state = listState,
                         contentPadding = PaddingValues(bottom = 32.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier.onPreviewKeyEvent { event ->
+                            if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                            when (event.key) {
+                                Key.DirectionDown -> moveDirFocusRow(1)
+                                Key.DirectionUp -> moveDirFocusRow(-1)
+                                else -> false
+                            }
+                        },
                     ) {
                         if (content.dirs.isNotEmpty()) {
                             item {
@@ -1228,7 +1266,16 @@ private fun FolderBrowserScreen(
                                                     .weight(1f)
                                                     .focusRequester(dirFocus)
                                                     .onFocusChanged { focusState ->
-                                                        if (focusState.isFocused) focusedDirRow = rowIndex
+                                                        if (!focusState.isFocused) return@onFocusChanged
+                                                        focusedDirRow = rowIndex
+                                                        focusedDirColumn = columnIndex
+                                                        if (rowIndex == pendingProgrammaticRow) {
+                                                            // 代码主动落的焦点（进入目录第一项 / 返回上级原文件夹）：保持原有位置
+                                                            pendingProgrammaticRow = -1
+                                                        } else if (!keyScrollInFlight) {
+                                                            // 兜底：从别处（歌曲列表 / 返回按钮）进来时也对齐到锚点行
+                                                            alignFocusRowToAnchor(rowIndex, content)
+                                                        }
                                                     },
                                                 onClick = { openDir(dir.path, "") },
                                             )
