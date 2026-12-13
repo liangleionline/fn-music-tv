@@ -65,6 +65,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.Saver
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
@@ -902,6 +904,38 @@ private fun parentPath(path: String): String {
     return if (idx < 0) "" else path.substring(0, idx)
 }
 
+/** 文件夹列表的滚动位置记忆：key 为目录路径，value 为 (首个可见项下标, 偏移像素)。 */
+private class FolderScrollMemory {
+    private val stored = mutableMapOf<String, Pair<Int, Int>>()
+
+    operator fun get(path: String): Pair<Int, Int>? = stored[path]
+
+    operator fun set(path: String, value: Pair<Int, Int>) {
+        stored[path] = value
+    }
+
+    fun flatten(): List<Any> = stored.flatMap { (path, value) -> listOf(path, value.first, value.second) }
+
+    fun restore(flat: List<Any>) {
+        stored.clear()
+        var i = 0
+        while (i + 2 < flat.size) {
+            val path = flat[i] as? String
+            val index = flat[i + 1] as? Int
+            val offset = flat[i + 2] as? Int
+            if (path != null && index != null && offset != null) {
+                stored[path] = index to offset
+            }
+            i += 3
+        }
+    }
+}
+
+private val FolderScrollMemorySaver: Saver<FolderScrollMemory, Any> = listSaver(
+    save = { it.flatten() },
+    restore = { FolderScrollMemory().apply { restore(it) } },
+)
+
 @Composable
 private fun FolderBrowserScreen(
     container: AuthenticatedAppDependencies,
@@ -915,12 +949,19 @@ private fun FolderBrowserScreen(
     var loading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<AppError?>(null) }
     var initialFocusRequested by remember { mutableStateOf(false) }
-    var settleNowPlaying by remember { mutableStateOf(true) }
+    // 只有“从播放页返回本目录”时才把焦点落到正在播放的歌曲行；
+    // 首次进入/下钻目录一律从第一条开始，避免列表停在目录中间。
+    var settleNowPlaying by rememberSaveable { mutableStateOf(false) }
+    // 各目录离开时的滚动位置（按目录路径记忆），返回上级时恢复
+    val scrollMemory = rememberSaveable(saver = FolderScrollMemorySaver) { FolderScrollMemory() }
+    // 返回上级目录后需要重新聚焦的子文件夹路径（即刚才退出的那个文件夹）
+    var returnFocusPath by rememberSaveable { mutableStateOf("") }
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
     val firstDirFocus = remember { FocusRequester() }
     val firstTrackFocus = remember { FocusRequester() }
     val nowPlayingTrackFocus = remember { FocusRequester() }
+    val dirFocusRequesters = remember { mutableMapOf<String, FocusRequester>() }
     val retryFocus = remember { FocusRequester() }
     val playbackState by container.playbackController.state.collectAsStateWithLifecycle()
     val currentGuid = playbackState.queueItems.firstOrNull { it.isCurrent }?.mediaId
@@ -946,11 +987,34 @@ private fun FolderBrowserScreen(
             loading = false
         }
     }
+
+    // 记住当前目录的滚动位置，供返回上级时恢复
+    fun rememberScroll() {
+        scrollMemory[dirPath] = listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset
+    }
+
+    // 切换目录：下钻时清空记忆里的返回焦点，退回上级时记住刚才所在的子文件夹
+    fun openDir(path: String, focusOnReturn: String) {
+        rememberScroll()
+        returnFocusPath = focusOnReturn
+        initialFocusRequested = false
+        if (path != dirPath) {
+            scope.launch { runCatching { listState.scrollToItem(0) } }
+        }
+        dirPath = path
+    }
+
+    fun goUp() {
+        if (dirPath.isEmpty()) {
+            onBack()
+        } else {
+            openDir(parentPath(dirPath), dirPath)
+        }
+    }
+
     LaunchedEffect(dirPath) { load(dirPath) }
 
-    BackHandler {
-        if (dirPath.isEmpty()) onBack() else dirPath = parentPath(dirPath)
-    }
+    BackHandler { goUp() }
 
     val breadcrumb = remember(dirPath) {
         if (dirPath.isEmpty()) {
@@ -968,6 +1032,8 @@ private fun FolderBrowserScreen(
         val queue = repository.prepareQueue(window.items)
         val queueIndex = queue.indexOfFirst { it.track.guid.value == target.guid.value }
         if (queue.isEmpty() || queueIndex < 0) return
+        // 记住离开时的位置：回本目录时按“正在播放”定位，回上级时按此位置恢复
+        rememberScroll()
         settleNowPlaying = true
         scope.launch {
             runCatching {
@@ -976,10 +1042,10 @@ private fun FolderBrowserScreen(
         }
     }
 
-    LaunchedEffect(children, loading, error) {
+    LaunchedEffect(dirPath, children, loading, error) {
         if (initialFocusRequested || loading || error != null) return@LaunchedEffect
         val content = children ?: return@LaunchedEffect
-        // 进入/从播放页返回：若当前正在播放的歌曲在本目录，优先把焦点落到它那一行。
+        // 从播放页返回本目录：若当前正在播放的歌曲在本目录，把焦点落到它那一行。
         if (settleNowPlaying && currentGuid != null) {
             val nowPlayingIndex = content.tracks.indexOfFirst { it.guid.value == currentGuid }
             if (nowPlayingIndex >= 0) {
@@ -999,6 +1065,28 @@ private fun FolderBrowserScreen(
             }
         }
         settleNowPlaying = false
+
+        // 返回到上级目录：恢复离开时的滚动位置，并把焦点落回刚才退出的那个文件夹。
+        val restoring = returnFocusPath.isNotEmpty() && parentPath(returnFocusPath) == dirPath
+        val saved = if (restoring) scrollMemory[dirPath] else null
+        if (saved != null) {
+            yield()
+            runCatching { listState.scrollToItem(saved.first, saved.second) }
+            // 聚焦会在滚动之后执行；该卡片此刻就在可视范围内，不会把列表拉回顶部。
+            val target = dirFocusRequesters[returnFocusPath]
+            if (target != null) {
+                yield()
+                runCatching { target.requestFocus() }
+            }
+            initialFocusRequested = true
+            returnFocusPath = ""
+            return@LaunchedEffect
+        }
+        returnFocusPath = ""
+
+        // 其余情况（首次进入 / 下钻子目录）：列表从第一条开始，焦点落在第一项。
+        yield()
+        runCatching { listState.scrollToItem(0) }
         if (content.dirs.isNotEmpty()) {
             yield()
             runCatching { firstDirFocus.requestFocus() }
@@ -1013,9 +1101,7 @@ private fun FolderBrowserScreen(
     Column(Modifier.fillMaxSize().padding(horizontal = 64.dp, vertical = 24.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             DetailBackButton(
-                onClick = {
-                    if (dirPath.isEmpty()) onBack() else dirPath = parentPath(dirPath)
-                },
+                onClick = { goUp() },
             )
             Spacer(Modifier.width(18.dp))
             Text("文件夹", fontSize = 28.sp, lineHeight = 32.sp, fontWeight = FontWeight.Bold)
@@ -1082,19 +1168,19 @@ private fun FolderBrowserScreen(
                                         horizontalArrangement = Arrangement.spacedBy(18.dp),
                                     ) {
                                         rowDirs.forEachIndexed { columnIndex, dir ->
+                                            // 每个文件夹卡片一个 FocusRequester：返回上级时按键路径找回并聚焦它
+                                            val dirFocus = remember(dir.path) {
+                                                dirFocusRequesters.getOrPut(dir.path) {
+                                                    if (rowIndex == 0 && columnIndex == 0) firstDirFocus else FocusRequester()
+                                                }
+                                            }
                                             FolderDirCard(
                                                 name = dir.name,
                                                 trackCount = dir.trackCount,
                                                 modifier = Modifier
                                                     .weight(1f)
-                                                    .then(
-                                                        if (rowIndex == 0 && columnIndex == 0) {
-                                                            Modifier.focusRequester(firstDirFocus)
-                                                        } else {
-                                                            Modifier
-                                                        },
-                                                    ),
-                                                onClick = { dirPath = dir.path },
+                                                    .focusRequester(dirFocus),
+                                                onClick = { openDir(dir.path, "") },
                                             )
                                         }
                                         repeat(4 - rowDirs.size) {
