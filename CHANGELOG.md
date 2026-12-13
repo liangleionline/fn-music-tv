@@ -14,7 +14,7 @@
 
 - **进入目录固定从第一条开始**：此前只要「正在播放的歌曲」也在当前目录里，进入该目录后列表会自动滚到那首歌所在的行，看起来像是从目录中间开始。现在「定位正在播放的歌曲」只在**从播放页退回本目录**时生效，首次进入或下钻子目录一律回到第一条并聚焦第一项。
 - **退回上级时保留原位置**：从歌曲页退回目录、再退回上级文件夹时，上级列表会恢复到离开时的滚动位置，并把焦点落回刚才进入的那个文件夹卡片上，不再回到目录最顶部第一条。
-- 实现方式：文件夹页新增按目录路径记忆的滚动位置表（`FolderScrollMemory`，随 `rememberSaveable` 一起持久化，切到播放页再返回也不会丢），每张文件夹卡片持有独立的 `FocusRequester`，返回上级时按路径找回并聚焦。改动集中在 `app/src/main/java/com/fnmusic/tv/ui/AuthenticatedApp.kt` 的 `FolderBrowserScreen`。
+- 实现方式：文件夹页新增按目录路径记忆的滚动位置表（`FolderScrollMemory`，随 `rememberSaveable` 一起持久化，切到播放页再返回也不会丢），每张文件夹卡片持有独立的 `FocusRequester`；焦点的请求改为等懒加载列表首屏项就绪后再连续几帧请求，避免焦点掉到顶部的返回按钮上。改动集中在 `app/src/main/java/com/fnmusic/tv/ui/AuthenticatedApp.kt` 的 `FolderBrowserScreen`。
 
 ## 1.2.15 - 2026-11-19（VERSION_CODE 49）
 

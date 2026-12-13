@@ -1042,6 +1042,25 @@ private fun FolderBrowserScreen(
         }
     }
 
+    // 列表项是懒加载的：首屏项还没布局完就 requestFocus 会静默失败（焦点掉到返回按钮上）。
+    // 这里等到列表至少有一个可见项，再连续几帧请求焦点。
+    suspend fun awaitListReady(attempts: Int = 24) {
+        var attempt = 0
+        while (attempt < attempts && listState.layoutInfo.visibleItemsInfo.isEmpty()) {
+            withFrameNanos { }
+            attempt++
+        }
+    }
+
+    suspend fun focusNow(resolve: () -> FocusRequester?) {
+        awaitListReady()
+        repeat(3) {
+            val requester = resolve()
+            if (requester != null) runCatching { requester.requestFocus() }
+            withFrameNanos { }
+        }
+    }
+
     LaunchedEffect(dirPath, children, loading, error) {
         if (initialFocusRequested || loading || error != null) return@LaunchedEffect
         val content = children ?: return@LaunchedEffect
@@ -1057,8 +1076,7 @@ private fun FolderBrowserScreen(
                 }
                 yield()
                 runCatching { listState.scrollToItem((trackListStart + nowPlayingIndex).coerceAtLeast(0)) }
-                yield()
-                runCatching { nowPlayingTrackFocus.requestFocus() }
+                focusNow { nowPlayingTrackFocus }
                 initialFocusRequested = true
                 settleNowPlaying = false
                 return@LaunchedEffect
@@ -1069,15 +1087,11 @@ private fun FolderBrowserScreen(
         // 返回到上级目录：恢复离开时的滚动位置，并把焦点落回刚才退出的那个文件夹。
         val restoring = returnFocusPath.isNotEmpty() && parentPath(returnFocusPath) == dirPath
         val saved = if (restoring) scrollMemory[dirPath] else null
+        val focusPath = returnFocusPath
         if (saved != null) {
             yield()
             runCatching { listState.scrollToItem(saved.first, saved.second) }
-            // 聚焦会在滚动之后执行；该卡片此刻就在可视范围内，不会把列表拉回顶部。
-            val target = dirFocusRequesters[returnFocusPath]
-            if (target != null) {
-                yield()
-                runCatching { target.requestFocus() }
-            }
+            focusNow { dirFocusRequesters[focusPath] ?: firstDirFocus }
             initialFocusRequested = true
             returnFocusPath = ""
             return@LaunchedEffect
@@ -1087,15 +1101,11 @@ private fun FolderBrowserScreen(
         // 其余情况（首次进入 / 下钻子目录）：列表从第一条开始，焦点落在第一项。
         yield()
         runCatching { listState.scrollToItem(0) }
-        if (content.dirs.isNotEmpty()) {
-            yield()
-            runCatching { firstDirFocus.requestFocus() }
-            initialFocusRequested = true
-        } else if (content.tracks.isNotEmpty()) {
-            yield()
-            runCatching { firstTrackFocus.requestFocus() }
-            initialFocusRequested = true
+        when {
+            content.dirs.isNotEmpty() -> focusNow { firstDirFocus }
+            content.tracks.isNotEmpty() -> focusNow { firstTrackFocus }
         }
+        initialFocusRequested = true
     }
 
     Column(Modifier.fillMaxSize().padding(horizontal = 64.dp, vertical = 24.dp)) {
