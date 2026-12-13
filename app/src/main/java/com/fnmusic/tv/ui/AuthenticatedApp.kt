@@ -983,6 +983,8 @@ private fun FolderBrowserScreen(
                 .onSuccess {
                     children = it
                     error = null
+                    // 换了目录就清掉上一份列表的焦点行，避免固定光标逻辑拿旧行号去摆新列表
+                    focusedDirRow = -1
                     // 每次文件夹加载后把诊断写入日志，可在 设置→崩溃日志 中查看“为什么卡加载”
                     CrashLogStore.appendEntry(
                         context.applicationContext,
@@ -1006,6 +1008,7 @@ private fun FolderBrowserScreen(
         rememberScroll()
         returnFocusPath = focusOnReturn
         initialFocusRequested = false
+        focusedDirRow = -1
         if (path != dirPath) {
             scope.launch { runCatching { listState.scrollToItem(0) } }
         }
