@@ -33,3 +33,7 @@ tool/update-publisher/
 
 # Local build/test scratch logs
 /*.log
+
+# 发布时生成的更新清单与校验文件（随 Release 资产上传，不入库）
+/update.json
+/fn-music-tv-*.apk.sha256
