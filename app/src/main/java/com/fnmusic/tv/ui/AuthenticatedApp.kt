@@ -936,6 +936,10 @@ private val FolderScrollMemorySaver: Saver<FolderScrollMemory, Any> = listSaver(
     restore = { FolderScrollMemory().apply { restore(it) } },
 )
 
+// 文件夹列表固定光标：焦点行始终停在可视区第几行（0 起，1 = 第 2 行）。
+// 取 1 是为了让焦点行上方还能看到一行、下方留两行预览，滚动时选择框几乎不位移。
+private const val FOLDER_FOCUS_ANCHOR_ROW = 1
+
 @Composable
 private fun FolderBrowserScreen(
     container: AuthenticatedAppDependencies,
@@ -956,6 +960,10 @@ private fun FolderBrowserScreen(
     val scrollMemory = rememberSaveable(saver = FolderScrollMemorySaver) { FolderScrollMemory() }
     // 返回上级目录后需要重新聚焦的子文件夹路径（即刚才退出的那个文件夹）
     var returnFocusPath by rememberSaveable { mutableStateOf("") }
+    // 焦点所在的行（0 起）：用于“选择框不动、列表滚动”的固定光标滚动
+    var focusedDirRow by remember { mutableStateOf(-1) }
+    // 由代码主动落焦点时，跳过那一次的固定光标校正（否则会把恢复的位置又顶到锚点行）
+    var pendingProgrammaticRow by remember { mutableStateOf(-1) }
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
     val firstDirFocus = remember { FocusRequester() }
@@ -1091,6 +1099,9 @@ private fun FolderBrowserScreen(
         if (saved != null) {
             yield()
             runCatching { listState.scrollToItem(saved.first, saved.second) }
+            // 这次是代码主动落焦点，不要让固定光标逻辑把刚恢复的位置又顶回锚点行
+            val restoredRow = content.dirs.indexOfFirst { it.path == focusPath }
+            pendingProgrammaticRow = if (restoredRow >= 0) restoredRow / 4 else -1
             focusNow { dirFocusRequesters[focusPath] ?: firstDirFocus }
             initialFocusRequested = true
             returnFocusPath = ""
@@ -1102,10 +1113,33 @@ private fun FolderBrowserScreen(
         yield()
         runCatching { listState.scrollToItem(0) }
         when {
-            content.dirs.isNotEmpty() -> focusNow { firstDirFocus }
+            content.dirs.isNotEmpty() -> {
+                pendingProgrammaticRow = 0
+                focusNow { firstDirFocus }
+            }
             content.tracks.isNotEmpty() -> focusNow { firstTrackFocus }
         }
         initialFocusRequested = true
+    }
+
+    // 固定光标滚动：电视端的习惯是”选择框不动、内容跟着滚”。
+    // 焦点行一变，就把这一行重新摆回可视区第 FOLDER_FOCUS_ANCHOR_ROW 行：
+    // 于是每按一下方向键，画面整体滚一行，选择框停在原地。
+    LaunchedEffect(focusedDirRow, children) {
+        val row = focusedDirRow
+        val content = children ?: return@LaunchedEffect
+        if (row < 0) return@LaunchedEffect
+        if (row == pendingProgrammaticRow) {
+            // 代码主动落的焦点（进入目录第一项 / 返回上级原文件夹）：保持原有位置，不做锚点校正
+            pendingProgrammaticRow = -1
+            return@LaunchedEffect
+        }
+        val headerItems = if (content.dirs.isNotEmpty()) 1 else 0
+        val target = (headerItems + row - FOLDER_FOCUS_ANCHOR_ROW).coerceAtLeast(0)
+        if (listState.firstVisibleItemIndex == target && listState.firstVisibleItemScrollOffset == 0) {
+            return@LaunchedEffect
+        }
+        runCatching { listState.scrollToItem(target) }
     }
 
     Column(Modifier.fillMaxSize().padding(horizontal = 64.dp, vertical = 24.dp)) {
@@ -1189,7 +1223,10 @@ private fun FolderBrowserScreen(
                                                 trackCount = dir.trackCount,
                                                 modifier = Modifier
                                                     .weight(1f)
-                                                    .focusRequester(dirFocus),
+                                                    .focusRequester(dirFocus)
+                                                    .onFocusChanged { focusState ->
+                                                        if (focusState.isFocused) focusedDirRow = rowIndex
+                                                    },
                                                 onClick = { openDir(dir.path, "") },
                                             )
                                         }
