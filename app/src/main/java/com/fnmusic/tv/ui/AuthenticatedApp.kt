@@ -1267,12 +1267,15 @@ private fun FolderBrowserScreen(
                                                     .focusRequester(dirFocus)
                                                     .onFocusChanged { focusState ->
                                                         if (!focusState.isFocused) return@onFocusChanged
+                                                        // 只有"换了行"才需要做锚点校正；左右移动是同一行内换列，
+                                                        // 这时再校正一次会把整屏内容推上去一行（表现为框往上跳一下又落回来）
+                                                        val rowChanged = rowIndex != focusedDirRow
                                                         focusedDirRow = rowIndex
                                                         focusedDirColumn = columnIndex
                                                         if (rowIndex == pendingProgrammaticRow) {
                                                             // 代码主动落的焦点（进入目录第一项 / 返回上级原文件夹）：保持原有位置
                                                             pendingProgrammaticRow = -1
-                                                        } else if (!keyScrollInFlight) {
+                                                        } else if (!keyScrollInFlight && rowChanged) {
                                                             // 兜底：从别处（歌曲列表 / 返回按钮）进来时也对齐到锚点行
                                                             alignFocusRowToAnchor(rowIndex, content)
                                                         }
