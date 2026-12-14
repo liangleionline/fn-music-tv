@@ -26,7 +26,7 @@
 本仓库是开源项目 **回声台**（[QiaoKes/fn-music-tv](https://github.com/QiaoKes/fn-music-tv)）的**二次开发分支（fork）**。
 
 - 原项目由 [QiaoKes](https://github.com/QiaoKes) 开发维护，使用 Kotlin、Compose for TV 与 Media3 构建，是针对电视大屏、横屏布局、遥控器和触屏操作做了专门适配的飞牛音乐第三方 Android TV 客户端。
-- 本分支以原作者 **v1.1.2** 代码为基线，围绕**电视端搜索、文件夹浏览、歌单管理、播放体验与可维护性**做了一系列增强与修复，目前已发布至 **v1.2.19**（版本线：v1.1.2 增强版 → v1.1.3 … v1.1.8 → v1.2.1 … v1.2.19）。
+- 本分支以原作者 **v1.1.2** 代码为基线，围绕**电视端搜索、文件夹浏览、歌单管理、播放体验与可维护性**做了一系列增强与修复，目前已发布至 **v1.2.20**（版本线：v1.1.2 增强版 → v1.1.3 … v1.1.8 → v1.2.1 … v1.2.20）。
 - 与原项目相同，本项目也是**第三方客户端，与飞牛官方无关**。使用前请确保已部署可访问的飞牛音乐服务，并遵守相关服务条款。
 
 > 感谢原作者 QiaoKes 的出色工作。如果本增强版对你有帮助，也欢迎回到原仓库给原作者一个 Star。
@@ -35,6 +35,7 @@
 
 | 版本 | 日期 | 主要内容 |
 | --- | --- | --- |
+| **v1.2.20** | 2026-12-14 | 修掉按住方向键连发时选择框乱蹦、甚至跑到左上角「返回」按钮上（到边界时按键不再漏给系统默认焦点搜索）；滚动量改按实测行高精确计算，焦点真正落上目标卡片才推进行号，落不上就隔帧重试并回滚；顺带修掉「最底一行按上、底下屏幕跳一下」和「歌曲列表里按上下被文件夹网格劫持」 |
 | **v1.2.19** | 2026-12-14 | 修掉左右移动时选择框「往上跳一行又落回来」：锚点对齐只在焦点换了行时才执行，同一行内换列不再动滚动位置 |
 | **v1.2.18** | 2026-12-14 | 固定光标滚动改为同帧完成：方向键由列表自己接管，先滚内容再落焦点，选择框不再出现「先往下跑一行、列表随后才滚」的两段动作；上下移动保持所在列不变 |
 | **v1.2.17** | 2026-12-13 | 文件夹列表改为「固定光标」滚动：按上下键时选择框停在可视区第 2 行不再往下跑，改由画面整体滚动跟随；进入目录落第一项、退回上级恢复位置的行为保持不变 |
@@ -84,7 +85,7 @@
 
 ## 下载与安装
 
-前往本仓库 [Releases](https://github.com/liangleionline/fn-music-tv/releases) 下载最新版 APK（当前最新为 `fn-music-tv-1.2.19-sideload-release.apk`）。
+前往本仓库 [Releases](https://github.com/liangleionline/fn-music-tv/releases) 下载最新版 APK（当前最新为 `fn-music-tv-1.2.20-sideload-release.apk`）。
 
 > **版本保留策略**：Release 区只保留最近 **3 个**版本，更早的版本会定期下线；如需历史版本，可从 git 提交历史自行构建。
 
@@ -92,7 +93,7 @@
 - 可通过 U 盘、文件管理器或 ADB 安装：
 
   ```sh
-  adb install fn-music-tv-1.2.19-sideload-release.apk
+  adb install fn-music-tv-1.2.20-sideload-release.apk
   ```
 
 - 若系统拦截安装，请在设备设置中允许当前文件管理器或安装工具「安装未知应用」。
@@ -175,8 +176,8 @@ cd fn-music-tv
 
    ```powershell
    pwsh tool/update-manifest/generate-update-json.ps1 `
-     -ApkPath app/build/outputs/apk/sideload/release/fn-music-tv-1.2.19-sideload-release.apk `
-     -ReleaseTag v1.2.19 `
+     -ApkPath app/build/outputs/apk/sideload/release/fn-music-tv-1.2.20-sideload-release.apk `
+     -ReleaseTag v1.2.20 `
      -OutputPath update.json
    ```
 
