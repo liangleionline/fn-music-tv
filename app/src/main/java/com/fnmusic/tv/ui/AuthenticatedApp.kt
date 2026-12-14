@@ -1193,16 +1193,26 @@ private fun FolderBrowserScreen(
         if (dirMoveInFlight) {
             // 上一次移动还没落实（或者这一帧已经挪过一行），把方向攒起来，每帧只走一行。
             // 连按方向键时宁可每帧慢一行，也不能让焦点跑到内容前面去。
-            pendingRowDelta = (pendingRowDelta + delta).coerceIn(-12, 12)
+            // 但方向一旦反过来，旧方向的积压必须立刻作废：松手后按反方向，却被攒下的旧方向
+            // 在第一帧又拽回去，就是"到底后按上，框弹回最后一行、要按好几次才上得去"的根因。
+            if (pendingRowDelta != 0 && (pendingRowDelta > 0) != (delta > 0)) pendingRowDelta = 0
+            pendingRowDelta = (pendingRowDelta + delta).coerceIn(-4, 4)
             return true
         }
         // 焦点不在文件夹卡片上（在歌曲列表里 / 刚从别处进来）时不接管按键，交回系统
         val row = focusedDirRow
-        if (row !in rows.indices) return false
+        if (row !in rows.indices) {
+            return false
+        }
+        // 非在途路径同样先清掉反向积压，避免这次已经走上去、下一帧又被旧方向拽回来
+        if (pendingRowDelta != 0 && (pendingRowDelta > 0) != (delta > 0)) pendingRowDelta = 0
         val targetRow = row + delta
         if (targetRow !in rows.indices) {
             // 到边界了：按键自己消化掉，不能还给系统默认焦点搜索，
-            // 否则焦点会跑到返回按钮上、甚至跑出可视区（这正是用户看到的"框飞了"）
+            // 否则焦点会跑到返回按钮上、甚至跑出可视区（这正是用户看到的"框飞了"）。
+            // 边界处攒下的积压一律作废——它不会再有下一步去消费，留着只会在下一次
+            // 反向按键成功后把我方刚走的那一行又拽回去。
+            pendingRowDelta = 0
             if (delta > 0 && content.tracks.isNotEmpty()) {
                 val entered = runCatching { firstTrackFocus.requestFocus() }.getOrDefault(false)
                 // 歌曲行没接住（正在播放那首没挂 firstTrackFocus）就交回系统默认，别把键吞掉
@@ -1267,6 +1277,7 @@ private fun FolderBrowserScreen(
             val step = if (queued > 0) 1 else -1
             pendingRowDelta = queued - step
             moveDirFocusRow(step)
+        } else {
         }
         // 移动结束后不解除屏蔽：只要焦点还在文件夹网格里，滚动就由我们自己算，
         // 交回框架会让它在左右换列 / 焦点重新进网格时补一次滚动，画面就会上下跳一下。
