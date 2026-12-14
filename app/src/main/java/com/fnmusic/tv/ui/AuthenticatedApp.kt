@@ -1,3 +1,5 @@
+@file:OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+
 package com.fnmusic.tv.ui
 
 import android.graphics.Bitmap
@@ -19,6 +21,8 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.gestures.BringIntoViewSpec
+import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -975,6 +979,20 @@ private fun FolderBrowserScreen(
     // 一次移动还没落实焦点（目标卡片可能还没被组合出来）时，把期间的新按键攒成一次
     var dirMoveInFlight by remember { mutableStateOf(false) }
     var pendingRowDelta by remember { mutableStateOf(0) }
+    // 自己按键滚屏的那一两帧里，屏蔽 Compose 默认的"把焦点卡片挪到视觉支点"滚动
+    // （Android 上默认是 PivotBringIntoViewSpec）。不屏蔽的话它会在我们滚完后再补一次滚动，
+    // 屏幕上就出现"框已经跑到下面好几行、内容还没跟上"的那一帧撕裂。
+    val suppressBringIntoView = remember { BooleanArray(1) }
+    val defaultBringIntoViewSpec = LocalBringIntoViewSpec.current
+    val folderBringIntoViewSpec = remember(defaultBringIntoViewSpec) {
+        object : BringIntoViewSpec {
+            override fun calculateScrollDistance(offset: Float, size: Float, containerSize: Float): Float =
+                // 焦点在文件夹网格里时，滚动位置全部由我们自己按行号算；
+                // 框架的"把焦点卡片挪到视觉支点"只会在我们滚完之后再补一次，表现为整屏上下跳。
+                if (suppressBringIntoView[0] || focusedDirRow >= 0) 0f
+                else defaultBringIntoViewSpec.calculateScrollDistance(offset, size, containerSize)
+        }
+    }
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
     val firstDirFocus = remember { FocusRequester() }
@@ -1161,6 +1179,9 @@ private fun FolderBrowserScreen(
         if (shift != 0f) listState.dispatchRawDelta(shift)
     }
 
+    // 每帧只放行一行：等上一行画出来，再把攒下来的方向接着走一步（真正的实现在 moveDirFocusRow 之后赋值）
+    var pumpPendingDirSteps: () -> Unit = {}
+
     // 上下键自己接管：先按行高精确滚一行，再把焦点落到目标卡片。
     // 关键：焦点必须真的落上去了才算移动成功；落不上（目标卡片还没被组合出来）就隔帧重试，
     // 三次都落不上就把这次滚动退回去。绝不先改行号——行号跑在焦点前面就是"按住方向键乱蹦、
@@ -1170,8 +1191,9 @@ private fun FolderBrowserScreen(
         val rows = content.dirs.chunked(4)
         if (rows.isEmpty()) return false
         if (dirMoveInFlight) {
-            // 上一次移动还没落实，只记最后一次方向，避免一次按键风暴把焦点顶到很远的卡片上
-            pendingRowDelta = delta
+            // 上一次移动还没落实（或者这一帧已经挪过一行），把方向攒起来，每帧只走一行。
+            // 连按方向键时宁可每帧慢一行，也不能让焦点跑到内容前面去。
+            pendingRowDelta = (pendingRowDelta + delta).coerceIn(-12, 12)
             return true
         }
         // 焦点不在文件夹卡片上（在歌曲列表里 / 刚从别处进来）时不接管按键，交回系统
@@ -1193,18 +1215,13 @@ private fun FolderBrowserScreen(
         val targetDirs = rows[targetRow]
         val col = focusedDirColumn.coerceIn(0, targetDirs.lastIndex)
         val target = targetDirs[col]
-        // 行高还没量到（理论上只发生在只有一行的时候）就退回用相邻两行的差值兜底
-        val pitch = if (rowPitchPx > 0f) {
-            rowPitchPx
-        } else {
-            val items = listState.layoutInfo.visibleItemsInfo
-            val header = if (content.dirs.isNotEmpty()) 1 else 0
-            val first = items.firstOrNull { it.index == header }?.offset
-            val second = items.firstOrNull { it.index == header + 1 }?.offset
-            if (first != null && second != null) (second - first).toFloat() else 0f
-        }
-        val shift = pitch * delta
-        if (shift != 0f) listState.dispatchRawDelta(shift)
+        // 目标行要落在锚点槽位：直接按"第几行"算绝对下标，滚动位置不再靠累加/差值推算，
+        // 这样连发时每一步都是同一个绝对坐标，不会一步步漂。
+        val headerItems = if (content.dirs.isNotEmpty()) 1 else 0
+        val anchorIndex = (headerItems + targetRow - FOLDER_FOCUS_ANCHOR_ROW).coerceAtLeast(0)
+        val previousIndex = (headerItems + row - FOLDER_FOCUS_ANCHOR_ROW).coerceAtLeast(0)
+        suppressBringIntoView[0] = true
+        listState.requestScrollToItem(anchorIndex)
         keyScrollInFlight = true
         val requester = dirFocusRequesters[target.path]
         val landed = requester != null && runCatching { requester.requestFocus() }.getOrDefault(false)
@@ -1212,9 +1229,10 @@ private fun FolderBrowserScreen(
             focusedDirRow = targetRow
             focusedDirColumn = col
             keyScrollInFlight = false
-            val queued = pendingRowDelta
-            pendingRowDelta = 0
-            if (queued != 0) moveDirFocusRow(queued)
+            // 这一行已经走完，但同一帧里不再接受下一次移动：等这一帧真正画出来、布局跟上再走下一行。
+            // 否则一帧内连走多行，屏幕上就会出现"框已经下去好几行、内容还没滚"的撕裂跳。
+            dirMoveInFlight = true
+            scope.launch { withFrameNanos { }; pumpPendingDirSteps() }
         } else {
             dirMoveInFlight = true
             scope.launch {
@@ -1230,17 +1248,28 @@ private fun FolderBrowserScreen(
                 if (ok) {
                     focusedDirRow = targetRow
                     focusedDirColumn = col
-                } else if (shift != 0f) {
-                    listState.dispatchRawDelta(-shift)
+                } else {
+                    // 焦点没落上去：把滚动退回原处，行号也没提交，下次按键还按原来的位置算
+                    listState.requestScrollToItem(previousIndex)
                 }
-                dirMoveInFlight = false
                 keyScrollInFlight = false
-                val queued = pendingRowDelta
-                pendingRowDelta = 0
-                if (queued != 0) moveDirFocusRow(queued)
+                pumpPendingDirSteps()
             }
         }
         return true
+    }
+
+    // 每帧只放行一行：等上一行画出来，再把攒下来的方向接着走一步
+    pumpPendingDirSteps = {
+        dirMoveInFlight = false
+        val queued = pendingRowDelta
+        if (queued != 0) {
+            val step = if (queued > 0) 1 else -1
+            pendingRowDelta = queued - step
+            moveDirFocusRow(step)
+        }
+        // 移动结束后不解除屏蔽：只要焦点还在文件夹网格里，滚动就由我们自己算，
+        // 交回框架会让它在左右换列 / 焦点重新进网格时补一次滚动，画面就会上下跳一下。
     }
 
     Column(Modifier.fillMaxSize().padding(horizontal = 64.dp, vertical = 24.dp)) {
@@ -1294,6 +1323,7 @@ private fun FolderBrowserScreen(
                     }
                 } else {
                     val dirRows = content.dirs.chunked(4)
+                    CompositionLocalProvider(LocalBringIntoViewSpec provides folderBringIntoViewSpec) {
                     LazyColumn(
                         state = listState,
                         contentPadding = PaddingValues(bottom = 32.dp),
@@ -1341,6 +1371,10 @@ private fun FolderBrowserScreen(
                                                         val rowChanged = rowIndex != focusedDirRow
                                                         focusedDirRow = rowIndex
                                                         focusedDirColumn = columnIndex
+                                                        // 只要焦点在文件夹网格里，就由我们自己控制滚动位置；
+                                                        // 否则框架的"把焦点卡片挪到支点"会额外补一次滚动，
+                                                        // 表现为左右换列时整屏上下跳几十像素。
+                                                        suppressBringIntoView[0] = true
                                                         if (rowIndex == pendingProgrammaticRow) {
                                                             // 代码主动落的焦点（进入目录第一项 / 返回上级原文件夹）：保持原有位置
                                                             pendingProgrammaticRow = -1
@@ -1381,7 +1415,11 @@ private fun FolderBrowserScreen(
                                         else -> Modifier
                                     }.onFocusChanged { focusState ->
                                         // 焦点落到歌曲行上：清掉文件夹行号，上下键交回系统正常处理
-                                        if (focusState.isFocused) focusedDirRow = -1
+                                        if (focusState.isFocused) {
+                                            focusedDirRow = -1
+                                            // 出了网格就把滚动决定权交回框架，进来/出去时它自己会把歌曲行带进可视区
+                                            suppressBringIntoView[0] = false
+                                        }
                                     },
                                     onClick = { playFolderTracks(content.tracks, index, track) },
                                 )
@@ -1394,6 +1432,7 @@ private fun FolderBrowserScreen(
                                 }
                             }
                         }
+                    }
                     }
                 }
             }
