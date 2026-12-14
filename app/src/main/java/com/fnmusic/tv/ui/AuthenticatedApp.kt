@@ -945,6 +945,54 @@ private val FolderScrollMemorySaver: Saver<FolderScrollMemory, Any> = listSaver(
 // 取 1 是为了让焦点行上方还能看到一行、下方留两行预览，滚动时选择框几乎不位移。
 private const val FOLDER_FOCUS_ANCHOR_ROW = 1
 
+// 歌曲列表（专辑 / 歌手 / 歌单 / 全部歌曲 / 文件夹内歌曲）的行锚定位置，
+// 占可视高度的比例区间：第一次落进列表时把锚点夹在这个区间里，之后每换一行都回到锚点。
+private const val TRACK_ROW_ANCHOR_MIN_FRACTION = 0.16f
+private const val TRACK_ROW_ANCHOR_MAX_FRACTION = 0.72f
+
+/**
+ * 歌曲列表的"行锚定"滚动。
+ *
+ * 起因：这些列表原来把滚动完全交给 Compose 框架的 bring-into-view —— 按下键时高亮框先挪到
+ * 下一行，框架过一两帧才把列表补滚上去，屏幕上就是"光标先动、内容后动"，也就是反馈里的"跳动"。
+ *
+ * 做法：焦点落到某一行的那一帧，直接用 dispatchRawDelta 把这一行拉回锚点位置，
+ * 滚屏和换行在同一帧完成，框基本不动、内容整行滑过去。框架的二次补滚由
+ * rememberSuppressedBringIntoViewSpec 屏蔽。
+ */
+private fun alignFocusedRowToAnchor(
+    listState: androidx.compose.foundation.lazy.LazyListState,
+    key: Any,
+    anchorHolder: IntArray,
+): Boolean {
+    val info = listState.layoutInfo
+    val viewport = info.viewportSize.height
+    if (viewport <= 0) return false
+    val item = info.visibleItemsInfo.firstOrNull { it.key == key } ?: return false
+    if (anchorHolder[0] < 0) {
+        anchorHolder[0] = item.offset.coerceIn(
+            (viewport * TRACK_ROW_ANCHOR_MIN_FRACTION).toInt(),
+            (viewport * TRACK_ROW_ANCHOR_MAX_FRACTION).toInt(),
+        )
+        return true
+    }
+    val delta = item.offset - anchorHolder[0]
+    if (delta != 0) listState.dispatchRawDelta(delta.toFloat())
+    return true
+}
+
+/** 自己接管滚屏的那些帧里，屏蔽框架"把焦点元素挪到支点"的补滚，避免滚两遍。 */
+@Composable
+private fun rememberSuppressedBringIntoViewSpec(suppress: BooleanArray): BringIntoViewSpec {
+    val defaultSpec = LocalBringIntoViewSpec.current
+    return remember(defaultSpec, suppress) {
+        object : BringIntoViewSpec {
+            override fun calculateScrollDistance(offset: Float, size: Float, containerSize: Float): Float =
+                if (suppress[0]) 0f else defaultSpec.calculateScrollDistance(offset, size, containerSize)
+        }
+    }
+}
+
 @Composable
 private fun FolderBrowserScreen(
     container: AuthenticatedAppDependencies,
@@ -983,6 +1031,8 @@ private fun FolderBrowserScreen(
     // （Android 上默认是 PivotBringIntoViewSpec）。不屏蔽的话它会在我们滚完后再补一次滚动，
     // 屏幕上就出现"框已经跑到下面好几行、内容还没跟上"的那一帧撕裂。
     val suppressBringIntoView = remember { BooleanArray(1) }
+    // 本目录歌曲行的锚点：换行时自己滚一帧，避免"框先动、屏幕后动"
+    val folderTrackRowAnchor = remember { intArrayOf(-1) }
     val defaultBringIntoViewSpec = LocalBringIntoViewSpec.current
     val folderBringIntoViewSpec = remember(defaultBringIntoViewSpec) {
         object : BringIntoViewSpec {
@@ -1286,7 +1336,16 @@ private fun FolderBrowserScreen(
     Column(Modifier.fillMaxSize().padding(horizontal = 64.dp, vertical = 24.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             DetailBackButton(
-                modifier = Modifier.focusRequester(backFocus),
+                modifier = Modifier
+                    .focusRequester(backFocus)
+                    .onFocusChanged {
+                        // 焦点离开列表（回到返回键）：滚动决定权交回框架，下次进列表重新取锚点
+                        if (it.isFocused) {
+                            suppressBringIntoView[0] = false
+                            folderTrackRowAnchor[0] = -1
+                            focusedDirRow = -1
+                        }
+                    },
                 onClick = { goUp() },
             )
             Spacer(Modifier.width(18.dp))
@@ -1425,11 +1484,13 @@ private fun FolderBrowserScreen(
                                         index == 0 -> Modifier.focusRequester(firstTrackFocus)
                                         else -> Modifier
                                     }.onFocusChanged { focusState ->
-                                        // 焦点落到歌曲行上：清掉文件夹行号，上下键交回系统正常处理
+                                        // 焦点落到歌曲行上：清掉文件夹行号，
+                                        // 上下换行仍由我们自己锚定滚动，不让框架"先挪框、后补滚"
                                         if (focusState.isFocused) {
                                             focusedDirRow = -1
-                                            // 出了网格就把滚动决定权交回框架，进来/出去时它自己会把歌曲行带进可视区
-                                            suppressBringIntoView[0] = false
+                                            // 能自己对齐就自己滚（同一帧完成），否则交回框架
+                                            suppressBringIntoView[0] =
+                                                alignFocusedRowToAnchor(listState, track.guid.value, folderTrackRowAnchor)
                                         }
                                     },
                                     onClick = { playFolderTracks(content.tracks, index, track) },
@@ -3512,6 +3573,18 @@ private fun DetailTrackCollection(
     emptyMessage: String,
     discGrouped: Boolean = false,
 ) {
+    // 歌曲行锚定：上下换行时由我们自己滚一帧，避免"框先动、屏幕后动"
+    val trackRowAnchor = remember { intArrayOf(-1) }
+    val suppressTrackBringIntoView = remember { BooleanArray(1) }
+    val trackBringIntoViewSpec = rememberSuppressedBringIntoViewSpec(suppressTrackBringIntoView)
+    LaunchedEffect(tracks, focusedKey) {
+        val trackFocused = focusedKey != null && tracks.any { it.guid.value == focusedKey }
+        if (!trackFocused) {
+            // 焦点不在歌曲行上（返回键 / 标签 / 播放全部 / 加载更多）：滚动交回框架
+            suppressTrackBringIntoView[0] = false
+            trackRowAnchor[0] = -1
+        }
+    }
     Column(Modifier.fillMaxSize().padding(horizontal = 42.dp, vertical = 24.dp)) {
         Row(Modifier.fillMaxWidth().height(184.dp), verticalAlignment = Alignment.Top) {
             DetailBackButton(
@@ -3611,6 +3684,7 @@ private fun DetailTrackCollection(
         if (showTrackList) {
             DetailTrackColumnHeader()
             Box(Modifier.fillMaxWidth().height(1.dp).background(Color.White.copy(alpha = 0.09f)))
+            CompositionLocalProvider(LocalBringIntoViewSpec provides trackBringIntoViewSpec) {
             LazyColumn(Modifier.weight(1f), state = listState) {
                 if (error != null) {
                     item { InlineError(error) }
@@ -3650,7 +3724,14 @@ private fun DetailTrackCollection(
                                 nowPlaying = track.guid.value == currentGuid,
                                 modifier = Modifier
                                     .then(if (focusedKey == track.guid.value) Modifier.focusRequester(restoredFocus) else Modifier)
-                                    .onFocusChanged { if (it.isFocused) onTrackFocused(index, track.guid.value) },
+                                    .onFocusChanged {
+                                        if (it.isFocused) {
+                                            // 能自己对齐就自己滚（同一帧完成）；行还没排进可视区时交回框架
+                                            suppressTrackBringIntoView[0] =
+                                                alignFocusedRowToAnchor(listState, track.guid.value, trackRowAnchor)
+                                            onTrackFocused(index, track.guid.value)
+                                        }
+                                    },
                                 onClick = { onTrack(index) },
                             )
                         }
@@ -3664,7 +3745,13 @@ private fun DetailTrackCollection(
                             nowPlaying = track.guid.value == currentGuid,
                             modifier = Modifier
                                 .then(if (focusedKey == track.guid.value) Modifier.focusRequester(restoredFocus) else Modifier)
-                                .onFocusChanged { if (it.isFocused) onTrackFocused(index, track.guid.value) },
+                                .onFocusChanged {
+                                    if (it.isFocused) {
+                                        suppressTrackBringIntoView[0] =
+                                            alignFocusedRowToAnchor(listState, track.guid.value, trackRowAnchor)
+                                        onTrackFocused(index, track.guid.value)
+                                    }
+                                },
                             onClick = { onTrack(index) },
                         )
                     }
@@ -3674,12 +3761,22 @@ private fun DetailTrackCollection(
                         Button(
                             enabled = !loading,
                             onClick = onLoadMore,
-                            modifier = Modifier.fillMaxWidth().height(52.dp).padding(top = 5.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(52.dp)
+                                .padding(top = 5.dp)
+                                .onFocusChanged {
+                                    if (it.isFocused) {
+                                        suppressTrackBringIntoView[0] = false
+                                        trackRowAnchor[0] = -1
+                                    }
+                                },
                         ) {
                             Text(if (loading) "正在加载" else "加载更多")
                         }
                     }
                 }
+            }
             }
         } else {
             Box(Modifier.weight(1f).fillMaxWidth()) { alternateContent() }
